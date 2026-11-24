@@ -1,0 +1,591 @@
+"use client";
+
+import { useState } from "react";
+import {
+  classify,
+  hasOnset,
+  TIERS,
+  type EventFlags,
+  type Reaction,
+  type Tier,
+} from "@/lib/classification";
+import {
+  DURATION_LABEL,
+  EVENT_FLAGS,
+  INTENSITIES,
+  SETTINGS,
+  SUBSTANCES,
+  DOSES,
+  YES_NO,
+  type Emergency,
+  type Exposure,
+  type YesNo,
+} from "@/lib/typology";
+import {
+  formatDateTime,
+  formatDay,
+  reporterById,
+  type Reporter,
+} from "@/lib/reporter";
+import { routeReport } from "@/lib/routing";
+
+// Exposure is reported as ids; these turn them back into readable lines.
+// Added after the 21 Aug CDPHE review, which found no exposure section at all.
+function exposureLines(e: Exposure): string[] {
+  const named = e.substances
+    .map((id) => SUBSTANCES.find((s) => s.id === id)?.label)
+    .filter(Boolean) as string[];
+  if (e.substanceOther.trim()) named.push(e.substanceOther.trim());
+
+  const setting = SETTINGS.find((s) => s.id === e.setting)?.label;
+
+  return [
+    `Substance: ${named.join(", ") || "not reported"}`,
+    `Also taken: ${e.alsoTook.trim() || "none reported"}`,
+    `Setting: ${setting ?? "not reported"}`,
+    `Product label: ${
+      e.productLabel.trim() || (e.productLabelUnknown ? "not sure" : "not reported")
+    }`,
+    `Amount: ${e.amount.trim() || (e.amountUnknown ? "not sure" : "not reported")}`,
+    `Doses: ${DOSES.find((d) => d.id === e.doses)?.label ?? "not reported"}`,
+    ...(e.leftover
+      ? [`Product left to test: ${yesNo(e.leftover)}`]
+      : []),
+  ];
+}
+
+const yesNo = (v: YesNo | null) =>
+  YES_NO.find((o) => o.id === v)?.label ?? "not reported";
+
+function emergencyLines(e: Emergency): string[] {
+  const lines = [`Emergency services called: ${yesNo(e.called)}`];
+  if (e.called === "yes") {
+    lines.push(
+      `Which: ${e.services.join(", ") || "not reported"}`,
+      `Time called: ${e.time || "not reported"}`,
+      `Transported: ${yesNo(e.transported)}${
+        e.transportedTo.trim() ? `, to ${e.transportedTo.trim()}` : ""
+      }`,
+      `Accompanied by facilitator or staff: ${yesNo(e.accompanied)}${
+        e.accompaniedDetails.trim() ? ` (${e.accompaniedDetails.trim()})` : ""
+      }`,
+      `Safety plan contact reached: ${yesNo(e.safetyContact)}${
+        e.safetyContactWhen.trim() ? `, ${e.safetyContactWhen.trim()}` : ""
+      }`,
+    );
+  }
+  if (e.response.trim()) lines.push(`Response: ${e.response.trim()}`);
+  return lines;
+}
+
+// Who reported it and when. Added after the 28 Oct 2026 meeting: the agencies'
+// clocks need the submission time, the session date, and for a business the
+// date it was told.
+function reporterLines(r: Reporter, submittedAt: Date): string[] {
+  const lines = [
+    `Submitted: ${formatDateTime(submittedAt)}`,
+    `Reported by: ${reporterById(r.role)?.label ?? "not reported"}`,
+    `Session or use: ${
+      r.dateUnknown || !r.sessionDate
+        ? "date not known"
+        : `${formatDay(r.sessionDate)}${r.sessionTime ? `, ${r.sessionTime}` : ""}`
+    }`,
+  ];
+  if (r.role === "facilitator" || r.role === "business") {
+    lines.push(`Facilitator: ${r.facilitatorName.trim() || "not given"}`);
+  }
+  if (r.role === "facilitator" || r.role === "business") {
+    lines.push(`Healing center or location: ${r.place.trim() || "not given"}`);
+  }
+  if (r.role === "business") {
+    lines.push(
+      `Told about it: ${r.notifiedDate ? formatDay(r.notifiedDate) : "date not given"}`,
+    );
+  }
+  const contact = [r.personEmail.trim(), r.personPhone.trim()].filter(Boolean);
+  lines.push(
+    `Person affected: ${r.personName.trim() || "name not given"}${
+      contact.length ? ` (${contact.join(", ")})` : ""
+    }`,
+  );
+  return lines;
+}
+
+const TIER_STYLES: Record<Tier, { badge: string; bar: string; ring: string }> = {
+  routine: {
+    badge: "bg-emerald-100 text-emerald-800",
+    bar: "bg-emerald-500",
+    ring: "ring-emerald-200",
+  },
+  challenging: {
+    badge: "bg-amber-100 text-amber-900",
+    bar: "bg-amber-500",
+    ring: "ring-amber-200",
+  },
+  serious: {
+    badge: "bg-rose-100 text-rose-800",
+    bar: "bg-rose-500",
+    ring: "ring-rose-200",
+  },
+};
+
+const timingLabel = (r: Reaction) =>
+  r.timing === "during" ? "during session" : "after session";
+
+const onsetLabel = (r: Reaction) => {
+  if (r.onsetUnknown || !hasOnset(r)) return "not sure";
+  if (r.timing === "during") return `${r.onsetTime} in the session`;
+  return r.onsetTime ? `${formatDay(r.onsetDate)}, ${r.onsetTime}` : formatDay(r.onsetDate);
+};
+
+function buildSummary(
+  reporter: Reporter,
+  submittedAt: Date,
+  reactions: Reaction[],
+  flags: EventFlags,
+  exposure: Exposure,
+  emergency: Emergency,
+): string {
+  const c = classify(reactions, flags);
+  const tier = TIERS[c.tier];
+  const routes = routeReport(reporter, exposure, emergency, reactions, flags, c.tier, c.review.length > 0, submittedAt);
+
+  const lines = [
+    "PRELIMINARY ADVERSE EVENT CLASSIFICATION",
+    "(Internal. For epidemiologist confirmation — generated by a draft PSI tool)",
+    "",
+    `Preliminary classification: ${tier.label}`,
+    `Harm categories: ${c.domains.join(", ") || "none selected"}`,
+    ...(c.review.length
+      ? [
+          "",
+          "NEEDS MEDICAL JUDGMENT: POSSIBLE IMPORTANT MEDICAL EVENT",
+          ...c.review.map((l) => `  ${l}`),
+        ]
+      : []),
+    "",
+    "REPORTER",
+    ...reporterLines(reporter, submittedAt).map((l) => `  ${l}`),
+    "",
+    "WHERE IT GOES",
+    ...routes.flatMap((r) => [
+      `  ${r.agency}: ${r.why}`,
+      ...(r.deadline ? [`    Deadline: ${r.deadline}`] : []),
+      ...r.checks.map((k) => `    [${k.met ? "x" : " "}] ${k.label}`),
+    ]),
+    "",
+    "EXPOSURE",
+    ...exposureLines(exposure).map((l) => `  ${l}`),
+    "",
+    "EMERGENCY SERVICES AND RESPONSE",
+    ...emergencyLines(emergency).map((l) => `  ${l}`),
+    "",
+    "REACTIONS",
+  ];
+
+  for (const r of c.results) {
+    const intensity =
+      INTENSITIES.find((i) => i.id === r.reaction.intensity)?.label ??
+      "not specified";
+    const duration = r.reaction.duration
+      ? DURATION_LABEL[r.reaction.duration]
+      : "not specified";
+    lines.push(
+      "",
+      `  ${r.reaction.label} (${timingLabel(r.reaction)})${
+        r.reaction.isOther ? " [free text]" : ""
+      }`,
+      `    Harm category: ${r.reaction.domainLabel}`,
+      `    Intensity: ${intensity}`,
+      `    Duration: ${duration}`,
+      `    Started: ${onsetLabel(r.reaction)}`,
+      `    Preliminary classification: ${TIERS[r.tier].label}`,
+      `    Why: ${r.reasons.join("; ")}`,
+    );
+  }
+
+  const checked = EVENT_FLAGS.filter((f) => flags[f.id]?.checked);
+  lines.push("", "EVENT-LEVEL SAFETY OUTCOMES");
+  if (checked.length === 0) {
+    lines.push("  none reported");
+  } else {
+    for (const f of checked) {
+      const causes = reactions.filter((r) =>
+        flags[f.id].reactionIds.includes(r.id),
+      );
+      const attribution = causes.length
+        ? ` (attributed to: ${causes
+            .map((c) => `${c.label}, ${timingLabel(c)}`)
+            .join("; ")})`
+        : "";
+      lines.push(`  - ${f.label}${attribution}`);
+    }
+  }
+
+  lines.push("", `Review guidance: ${tier.review}`);
+  return lines.join("\n");
+}
+
+export default function Result({
+  reporter,
+  submittedAt,
+  reactions,
+  flags,
+  exposure,
+  emergency,
+  onRestart,
+}: {
+  reporter: Reporter;
+  submittedAt: Date;
+  reactions: Reaction[];
+  flags: EventFlags;
+  exposure: Exposure;
+  emergency: Emergency;
+  onRestart: () => void;
+}) {
+  // The preliminary classification is for CDPHE, not for the person reporting.
+  // Showing it to the reporter risks steering what they report, so it sits
+  // behind this toggle. In a real deployment this would be an authenticated
+  // reviewer screen rather than a button.
+  const [reviewer, setReviewer] = useState(false);
+
+  const c = classify(reactions, flags);
+
+  // Safety guidance is not the same thing as a classification. A person who is
+  // still unwell should be told to get care whatever tier the tool assigned.
+  const unresolved = reactions.some(
+    (r) => r.duration === "ongoing" || r.duration === "weeks",
+  );
+  const urgent =
+    EVENT_FLAGS.some((f) => flags[f.id]?.checked) || c.tier === "serious";
+
+  return (
+    <div className="space-y-6">
+      {/* What the person reporting sees */}
+      <div className="rounded-2xl bg-white p-6 shadow-sm ring-1 ring-slate-200">
+        <span className="inline-block rounded-full bg-slate-900 px-3 py-1 text-xs font-semibold uppercase tracking-wide text-white">
+          Report ready
+        </span>
+        <h2 className="mt-3 text-2xl font-semibold text-slate-900">
+          Thank you. This is worth reporting.
+        </h2>
+        <p className="mt-1 text-sm text-slate-500">
+          Received {formatDateTime(submittedAt)}
+        </p>
+        <p className="mt-2 text-slate-600">
+          Every adverse event is collected, however minor it seems. Mild and
+          short-lived effects matter as much to public health monitoring as
+          severe ones, because the patterns only show up across many reports.
+        </p>
+
+        <div className="mt-5 rounded-xl bg-slate-50 p-4 ring-1 ring-slate-200">
+          <h3 className="text-sm font-semibold text-slate-900">
+            What you reported
+          </h3>
+          <ul className="mt-2 space-y-1.5">
+            {reactions.map((r) => (
+              <li key={r.id} className="flex gap-2 text-sm text-slate-600">
+                <span className="mt-1.5 h-1.5 w-1.5 shrink-0 rounded-full bg-slate-400" />
+                <span>
+                  {r.label}{" "}
+                  <span className="text-slate-400">({timingLabel(r)})</span>
+                </span>
+              </li>
+            ))}
+            {EVENT_FLAGS.filter((f) => flags[f.id]?.checked).map((f) => (
+              <li key={f.id} className="flex gap-2 text-sm text-slate-600">
+                <span className="mt-1.5 h-1.5 w-1.5 shrink-0 rounded-full bg-slate-400" />
+                <span>{f.label}</span>
+              </li>
+            ))}
+          </ul>
+        </div>
+      </div>
+
+      {(urgent || unresolved) && (
+        <div className="rounded-2xl bg-rose-50 p-5 ring-1 ring-rose-200">
+          <h3 className="font-semibold text-rose-900">
+            If you are still unwell, get care now
+          </h3>
+          <p className="mt-1.5 text-sm text-rose-900/90">
+            Reporting is not medical help. If symptoms are ongoing or getting
+            worse, contact a healthcare provider. If this is an emergency, or
+            anyone is at risk of harm, call 911. For mental health crisis
+            support, call or text 988.
+          </p>
+        </div>
+      )}
+
+      {/* Reviewer-only: the preliminary classification */}
+      <div className="rounded-2xl border border-dashed border-slate-300 bg-slate-50 p-5">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div>
+            <h3 className="text-sm font-semibold text-slate-900">
+              Preliminary classification
+            </h3>
+            <p className="text-sm text-slate-500">
+              Internal to CDPHE. Not shown to the person reporting.
+            </p>
+          </div>
+          <button
+            onClick={() => setReviewer((v) => !v)}
+            aria-expanded={reviewer}
+            className="rounded-xl bg-white px-4 py-2 text-sm font-medium text-slate-700 ring-1 ring-slate-300 transition hover:bg-slate-100"
+          >
+            {reviewer ? "Hide reviewer view" : "Reviewer view"}
+          </button>
+        </div>
+
+        {reviewer && (
+          <ReviewerView
+            reporter={reporter}
+            submittedAt={submittedAt}
+            reactions={reactions}
+            flags={flags}
+            exposure={exposure}
+            emergency={emergency}
+          />
+        )}
+      </div>
+
+      <div className="flex flex-wrap gap-3">
+        <button
+          onClick={onRestart}
+          className="rounded-xl bg-white px-5 py-2.5 font-medium text-slate-700 ring-1 ring-slate-300 transition hover:bg-slate-50"
+        >
+          Start over
+        </button>
+      </div>
+    </div>
+  );
+}
+
+function ReviewerView({
+  reporter,
+  submittedAt,
+  reactions,
+  flags,
+  exposure,
+  emergency,
+}: {
+  reporter: Reporter;
+  submittedAt: Date;
+  reactions: Reaction[];
+  flags: EventFlags;
+  exposure: Exposure;
+  emergency: Emergency;
+}) {
+  const [copied, setCopied] = useState(false);
+  const c = classify(reactions, flags);
+  const tier = TIERS[c.tier];
+  const styles = TIER_STYLES[c.tier];
+  const routes = routeReport(reporter, exposure, emergency, reactions, flags, c.tier, c.review.length > 0, submittedAt);
+
+  async function copy() {
+    await navigator.clipboard.writeText(
+      buildSummary(reporter, submittedAt, reactions, flags, exposure, emergency),
+    );
+    setCopied(true);
+    setTimeout(() => setCopied(false), 2000);
+  }
+
+  return (
+    <div className="mt-5 space-y-4">
+      <div className={`rounded-2xl bg-white p-5 ring-1 ${styles.ring}`}>
+        <div className={`mb-4 h-1.5 w-full rounded-full ${styles.bar}`} />
+        <span
+          className={`inline-block rounded-full px-3 py-1 text-xs font-semibold uppercase tracking-wide ${styles.badge}`}
+        >
+          Preliminary
+        </span>
+        <h4 className="mt-3 text-xl font-semibold text-slate-900">
+          {tier.label}
+        </h4>
+        <p className="mt-2 text-slate-600">{tier.summary}</p>
+        <p className="mt-2 text-sm text-slate-500">
+          The event takes the classification of its most severe reaction.
+        </p>
+
+        {c.review.length > 0 && (
+          <div className="mt-4 rounded-lg bg-amber-50 p-3 ring-1 ring-amber-200">
+            <p className="text-xs font-semibold uppercase tracking-wide text-amber-900">
+              Needs medical judgment: possible important medical event
+            </p>
+            <p className="mt-1 text-sm text-amber-900/80">
+              The rules count an important medical event as serious on medical
+              judgment, which would start DORA&apos;s 24-hour clock. The form
+              cannot make that judgment, so these need someone to make it.
+            </p>
+            <ul className="mt-2 space-y-0.5 text-sm text-amber-900">
+              {c.review.map((l) => (
+                <li key={l}>{l}</li>
+              ))}
+            </ul>
+          </div>
+        )}
+
+        {c.domains.length > 0 && (
+          <div className="mt-4 flex flex-wrap gap-2">
+            {c.domains.map((d) => (
+              <span
+                key={d}
+                className="rounded-full bg-slate-100 px-3 py-1 text-sm text-slate-700"
+              >
+                {d}
+              </span>
+            ))}
+          </div>
+        )}
+
+        <div className="mt-4 rounded-lg bg-slate-50 p-3">
+          <p className="text-xs font-semibold uppercase tracking-wide text-slate-500">
+            Reporter
+          </p>
+          <ul className="mt-1 space-y-0.5 text-sm text-slate-600">
+            {reporterLines(reporter, submittedAt).map((l) => (
+              <li key={l}>{l}</li>
+            ))}
+          </ul>
+        </div>
+
+        <div className="mt-3 rounded-lg bg-slate-50 p-3">
+          <p className="text-xs font-semibold uppercase tracking-wide text-slate-500">
+            Exposure
+          </p>
+          <ul className="mt-1 space-y-0.5 text-sm text-slate-600">
+            {exposureLines(exposure).map((l) => (
+              <li key={l}>{l}</li>
+            ))}
+          </ul>
+        </div>
+
+        <div className="mt-3 rounded-lg bg-slate-50 p-3">
+          <p className="text-xs font-semibold uppercase tracking-wide text-slate-500">
+            Emergency services and response
+          </p>
+          <ul className="mt-1 space-y-0.5 text-sm text-slate-600">
+            {emergencyLines(emergency).map((l) => (
+              <li key={l}>{l}</li>
+            ))}
+          </ul>
+        </div>
+
+        <p className="mt-4 rounded-lg bg-slate-50 p-3 text-sm text-slate-600">
+          <span className="font-medium text-slate-800">Review guidance: </span>
+          {tier.review}
+        </p>
+      </div>
+
+      <div className="rounded-2xl bg-white p-5 ring-1 ring-slate-200">
+        <h4 className="text-sm font-semibold uppercase tracking-wide text-slate-500">
+          Where this report goes
+        </h4>
+        <p className="mt-1 text-sm text-slate-500">
+          Every report lands in one database. The agencies below would be
+          notified, with what their rules ask for.
+        </p>
+        <div className="mt-4 space-y-3">
+          {routes.map((r) => (
+            <div key={r.agency} className="rounded-xl border border-slate-200 p-4">
+              <div className="flex flex-wrap items-baseline gap-2">
+                <span className="font-semibold text-slate-900">{r.agency}</span>
+                <span className="text-sm text-slate-500">{r.why}</span>
+              </div>
+              {r.deadline && (
+                <p className="mt-2 rounded-lg bg-amber-50 p-2.5 text-sm text-amber-900">
+                  {r.deadline}
+                </p>
+              )}
+              <ul className="mt-2 grid gap-1 sm:grid-cols-2">
+                {r.checks.map((k) => (
+                  <li key={k.label} className="flex gap-2 text-sm">
+                    <span className={k.met ? "text-emerald-600" : "text-slate-300"}>
+                      {k.met ? "✓" : "○"}
+                    </span>
+                    <span className={k.met ? "text-slate-700" : "text-slate-400"}>
+                      {k.label}
+                    </span>
+                  </li>
+                ))}
+              </ul>
+            </div>
+          ))}
+        </div>
+      </div>
+
+      <div className="rounded-2xl bg-white p-5 ring-1 ring-slate-200">
+        <h4 className="text-sm font-semibold uppercase tracking-wide text-slate-500">
+          Reaction by reaction
+        </h4>
+
+        <div className="mt-4 space-y-3">
+          {c.results.map((r) => {
+            const s = TIER_STYLES[r.tier];
+            return (
+              <div
+                key={r.reaction.id}
+                className="rounded-xl border border-slate-200 p-4"
+              >
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span className="font-medium text-slate-900">
+                      {r.reaction.label}
+                    </span>
+                    {r.reaction.isOther && (
+                      <span className="rounded-full bg-slate-100 px-2 py-0.5 text-xs text-slate-500">
+                        other
+                      </span>
+                    )}
+                    <span className="text-xs text-slate-500">
+                      {timingLabel(r.reaction)} · started {onsetLabel(r.reaction)} ·{" "}
+                      {r.reaction.domainLabel}
+                    </span>
+                  </div>
+                  <span
+                    className={`rounded-full px-3 py-1 text-xs font-semibold ${s.badge}`}
+                  >
+                    {TIERS[r.tier].label}
+                  </span>
+                </div>
+
+                <ul className="mt-2 space-y-1">
+                  {r.reasons.map((reason) => (
+                    <li
+                      key={reason}
+                      className="flex gap-2 text-sm text-slate-600"
+                    >
+                      <span
+                        className={`mt-1.5 h-1.5 w-1.5 shrink-0 rounded-full ${s.bar}`}
+                      />
+                      <span>{reason}</span>
+                    </li>
+                  ))}
+                </ul>
+
+                {r.reaction.isOther && (
+                  <p className="mt-2 text-xs text-slate-500">
+                    Free-text reaction. It can&apos;t be matched against the
+                    medical-judgment list, so a reviewer should read it directly.
+                  </p>
+                )}
+              </div>
+            );
+          })}
+        </div>
+      </div>
+
+      <div className="rounded-xl bg-white p-4 text-sm text-slate-600 ring-1 ring-slate-200">
+        This is a <strong>preliminary</strong> classification from a draft tool.
+        It is a starting point for a reviewer, not a decision. Final
+        categorization should be confirmed by a trained epidemiologist.
+      </div>
+
+      <button
+        onClick={copy}
+        className="rounded-xl bg-slate-900 px-5 py-2.5 font-medium text-white transition hover:bg-slate-700"
+      >
+        {copied ? "Copied" : "Copy summary"}
+      </button>
+    </div>
+  );
+}
